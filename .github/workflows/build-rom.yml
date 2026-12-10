@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Full crDroid 17 / Android 17 ROM build workflow for gaokun3 (with QSEECOM TEE + fTPM 2.0).
+# Requires an x86_64 runner with >= 64 GB RAM and >= 400 GB free disk space
+# (either a self-hosted x86_64 machine or a GitHub Larger Runner).
+name: build-rom
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "Runner label (e.g. self-hosted or a GitHub Larger Runner label)"
+        required: true
+        default: "self-hosted"
+      work_dir:
+        description: "Absolute directory for the crDroid 17 source tree (~400 GB free required)"
+        required: true
+        default: "/mnt/crdroid17"
+      kernel_run_id:
+        description: "Optional grayawa/linux-patches build-android-kernel run ID to reuse vmlinuz.efi + gaokun3.dtb (leave empty to build kernel inline)"
+        required: false
+        default: ""
+      dev_build:
+        description: "Build GAOKUN3_DEV_BUILD=1 (development build; do not publish publicly)"
+        type: boolean
+        required: false
+        default: false
+      publish_draft_release:
+        description: "Upload boot.img, super.img.zst, and OTA zip to a Draft GitHub Release"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: build-rom-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 360
+    steps:
+      - name: Check out gaokun-android
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Preflight runner architecture, RAM, and disk space
+        env:
+          WORK_DIR: ${{ inputs.work_dir }}
+        run: |
+          arch=$(uname -m)
+          if [ "$arch" != "x86_64" ]; then
+            echo "::error::AOSP/crDroid 17 requires an x86_64 host (got $arch)"
+            exit 1
+          fi
+          mkdir -p "$WORK_DIR"
+          free_gb=$(df -BG --output=avail "$WORK_DIR" | tail -n 1 | tr -dc '0-9')
+          mem_gb=$(awk '/MemTotal:/ { printf "%d", $2/1024/1024 }' /proc/meminfo)
+          echo "Host: $arch, RAM: ${mem_gb} GiB, Free disk at $WORK_DIR: ${free_gb} GiB"
+          if [ "$free_gb" -lt 300 ]; then
+            echo "::error::At least 300 GiB free disk space is required at $WORK_DIR (found ${free_gb} GiB)"
+            exit 1
+          fi
+
+      - name: Sync crDroid 17 source tree with fork local manifest
+        env:
+          WORK_DIR: ${{ inputs.work_dir }}
+        run: |
+          cd "$WORK_DIR"
+          if [ ! -d .repo ]; then
+            repo init -u https://github.com/crdroidandroid/android.git -b 17.0 --depth=1 --git-lfs
+          fi
+          mkdir -p .repo/local_manifests
+          cp "$GITHUB_WORKSPACE/manifests/local_manifest_gaokun3.xml" .repo/local_manifests/local_manifest_gaokun3.xml
+          repo sync -c --no-clone-bundle --no-tags --force-sync -j"$(nproc)"
+
+      - name: Prepare Linux 7.4 kernel (vmlinuz.efi + gaokun3.dtb)
+        env:
+          WORK_DIR: ${{ inputs.work_dir }}
+          KERNEL_RUN_ID: ${{ inputs.kernel_run_id }}
+          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+        run: |
+          PB="$WORK_DIR/device/huawei/gaokun3/prebuilt-boot"
+          rm -rf "$PB/dtb" "$PB/vmlinuz.efi"
+          mkdir -p "$PB/dtb"
+          if [ -n "$KERNEL_RUN_ID" ]; then
+            tmp=$(mktemp -d)
+            gh run download "$KERNEL_RUN_ID" -R grayawa/linux-patches -n gaokun3-android-kernel-7.4 -D "$tmp"
+            cp "$tmp/vmlinuz.efi" "$PB/vmlinuz.efi"
+            cp "$tmp/dtb/gaokun3.dtb" "$PB/dtb/gaokun3.dtb"
+            rm -rf "$tmp"
+          else
+            # Build Linux 7.4 kernel inline from grayawa/linux-patches pinned in scripts/kernel-source.conf.
+            source "$GITHUB_WORKSPACE/scripts/kernel-source.conf"
+            kwork="$WORK_DIR/.kernel-build"
+            rm -rf "$kwork"
+            mkdir -p "$kwork"
+            git clone "$LINUX_PATCHES_URL" "$kwork/linux-patches"
+            git -C "$kwork/linux-patches" checkout "$LINUX_PATCHES_COMMIT"
+            python3 "$kwork/linux-patches/scripts/replay.py" "$kwork/linux" \
+              --flavor android \
+              --fetch "$LINUX_TREE_URL" \
+              --fetch-base-url
+            mkdir -p "$kwork/kout"
+            make -C "$kwork/linux" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O="$kwork/kout" gaokun3_defconfig
+            for cfg in $LINUX_CONFIG_SCRIPTS; do
+              (cd "$kwork/linux" && bash "$kwork/linux-patches/$cfg" "$kwork/kout")
+            done
+            make -C "$kwork/linux" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O="$kwork/kout" -j"$(nproc)" \
+              vmlinuz.efi qcom/sc8280xp-huawei-gaokun3.dtb
+            cp "$kwork/kout/arch/arm64/boot/vmlinuz.efi" "$PB/vmlinuz.efi"
+            cp "$kwork/kout/arch/arm64/boot/dts/qcom/sc8280xp-huawei-gaokun3.dtb" "$PB/dtb/gaokun3.dtb"
+          fi
+          ls -lh "$PB/vmlinuz.efi" "$PB/dtb/gaokun3.dtb"
+
+      - name: Run prepare-tree.sh (fetch blobs, verify XML, apply crdroid-patches)
+        env:
+          WORK_DIR: ${{ inputs.work_dir }}
+          GAOKUN3_DEV_BUILD: ${{ inputs.dev_build && '1' || '' }}
+        run: |
+          cd "$WORK_DIR"
+          bash vendor/gaokun3-patches/scripts/prepare-tree.sh . \
+            --manifest "$GITHUB_WORKSPACE/manifests/local_manifest_gaokun3.xml"
+
+      - name: Build crDroid 17 (bacon + superimage)
+        env:
+          WORK_DIR: ${{ inputs.work_dir }}
+          GAOKUN3_DEV_BUILD: ${{ inputs.dev_build && '1' || '' }}
+        run: |
+          cd "$WORK_DIR"
+          set +u
+          source build/envsetup.sh
+          lunch lineage_gaokun3-cp2a-userdebug
+          m bacon superimage
+
+      - name: Package outputs and publish Draft Release
+        if: ${{ inputs.publish_draft_release }}
+        env:
+          WORK_DIR: ${{ inputs.work_dir }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT="$WORK_DIR/out/target/product/gaokun3"
+          STAGE="$WORK_DIR/.release-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "$OUT/boot.img" "$STAGE/boot.img"
+          zstd -T0 -19 "$OUT/super.img" -o "$STAGE/super.img.zst"
+          ota_zip=$(ls -t "$OUT"/crDroidAndroid-*.zip | head -n 1)
+          cp "$ota_zip" "$STAGE/"
+          (cd "$STAGE" && sha256sum * > sha256sums.txt)
+          tag="tee-ftpm-7.4-$(date -u +%Y%m%d-%H%M)"
+          gh release create "$tag" "$STAGE"/* \
+            --draft \
+            --title "gaokun3 crDroid 17 TEE/fTPM 2.0 ($tag)" \
+            --notes "Built from grayawa forks (tee-ftpm-7.4) with Qualcomm QSEECOM TEE + fTPM 2.0 KeyMint/Gatekeeper/Biometrics support."
